@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Gitanushilanam 2026 — OMR Scanner</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- SheetJS for Excel (.xlsx) Export -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+  <!-- Tesseract.js for Offline OCR -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <!-- OpenCV.js for Marker Alignment & Bubble Detection -->
+  <script async src="https://docs.opencv.org/4.9.0/opencv.js" onload="onOpenCvReady()"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <h1>Gitanushilanam 2026</h1>
+      <p class="subtitle">OMR Quiz Checker &amp; Excel Exporter</p>
+    </div>
+    <div class="status-pills">
+      <span id="cvStatus" class="pill pill-loading">Loading Vision...</span>
+      <span id="ocrStatus" class="pill pill-idle">OCR Ready on Scan</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. CAMERA / UPLOAD SECTION -->
+    <section class="card" id="scannerCard">
+      <div class="card-header">
+        <h2>1. Scan OMR Sheet</h2>
+        <div class="sensitivity-wrap">
+          <label for="fillThreshold">Sensitivity:</label>
+          <input type="range" id="fillThreshold" min="15" max="45" value="25" />
+          <span id="thresholdVal">25%</span>
+        </div>
+      </div>
+
+      <div class="camera-box">
+        <video id="video" autoplay playsinline muted></video>
+        <div class="guide-overlay">
+          <div class="guide-rect">
+            <span>Align full OMR sheet inside frame</span>
+          </div>
+        </div>
+        <canvas id="captureCanvas" hidden></canvas>
+      </div>
+
+      <div class="btn-row">
+        <button id="startCamBtn" class="btn btn-secondary">Start / Switch Camera</button>
+        <button id="captureBtn" class="btn btn-primary" disabled>Capture &amp; Scan</button>
+        <label class="btn btn-outline upload-label">
+          Upload Photo
+          <input type="file" id="fileInput" accept="image/*" hidden />
+        </label>
+      </div>
+      <p id="scanMessage" class="hint-text">Hold the phone flat over the sheet in good lighting so all 15 black square markers are visible.</p>
+    </section>
+
+    <!-- 2. VERIFICATION & EDIT SECTION -->
+    <section class="card hidden" id="reviewCard">
+      <div class="card-header">
+        <h2>2. Verify &amp; Save</h2>
+        <span id="scoreBadge" class="score-badge">Score: 0</span>
+      </div>
+
+      <div class="review-grid">
+        <div class="preview-col">
+          <p class="field-label">Detected Bubbles Preview (Green = Correct, Red = Wrong, Orange = Multi-0)</p>
+          <canvas id="annotatedCanvas"></canvas>
+        </div>
+
+        <div class="fields-col">
+          <div class="field-group">
+            <label for="inpRoll">Roll No (Leave blank for "MI")</label>
+            <input type="text" id="inpRoll" placeholder="e.g. 10245 or MI" />
+          </div>
+
+          <div class="field-group">
+            <label for="inpName">Name (Handwriting Preview Below)</label>
+            <canvas id="cropName" class="crop-preview"></canvas>
+            <input type="text" id="inpName" placeholder="Enter Name or leave blank for MI" />
+          </div>
+
+          <div class="field-group">
+            <label for="inpClass">Class (Handwriting Preview Below)</label>
+            <canvas id="cropClass" class="crop-preview"></canvas>
+            <input type="text" id="inpClass" placeholder="Enter Class or leave blank for MI" />
+          </div>
+
+          <div class="field-group">
+            <label for="inpSchool">School (Handwriting Preview Below)</label>
+            <canvas id="cropSchool" class="crop-preview"></canvas>
+            <input type="text" id="inpSchool" placeholder="Enter School or leave blank for MI" />
+          </div>
+
+          <div class="summary-boxes">
+            <div class="s-box s-ok"><span>Correct</span><strong id="cntCorrect">0</strong></div>
+            <div class="s-box s-err"><span>Incorrect</span><strong id="cntIncorrect">0</strong></div>
+            <div class="s-box s-un"><span>Unattempted</span><strong id="cntUnattempted">0</strong></div>
+            <div class="s-box s-tot"><span>Total</span><strong id="cntTotal">0</strong></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="answers-editor">
+        <p class="field-label">Q1–Q20 Detected Responses (Tap any option to toggle/fix if needed)</p>
+        <div id="questionsGrid" class="questions-grid"></div>
+      </div>
+
+      <div class="btn-row">
+        <button id="saveRecordBtn" class="btn btn-success">Save to Excel List</button>
+        <button id="discardBtn" class="btn btn-danger-outline">Discard &amp; Rescan</button>
+      </div>
+    </section>
+
+    <!-- 3. RECORDS & TOP 10 ANALYSIS SECTION -->
+    <section class="card" id="recordsCard">
+      <div class="card-header">
+        <h2>3. Saved Records (<span id="recordCount">0</span>)</h2>
+        <div class="btn-row compact">
+          <button id="exportExcelBtn" class="btn btn-primary" disabled>Download Excel (.xlsx)</button>
+          <button id="clearAllBtn" class="btn btn-danger-outline">Clear All</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="recordsTable">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Roll No</th>
+              <th>Name</th>
+              <th>Class</th>
+              <th>School</th>
+              <th>Correct</th>
+              <th>Incorrect</th>
+              <th>Unattempted</th>
+              <th>Total Score</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="recordsBody">
+            <tr><td colspan="10" class="empty-cell">No sheets scanned yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="top10-section">
+        <h3>Top 10 Students Preview (Included at bottom of Excel)</h3>
+        <div class="table-wrap">
+          <table id="top10Table">
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Roll No</th>
+                <th>Name</th>
+                <th>Class</th>
+                <th>School</th>
+                <th>Total Score</th>
+              </tr>
+            </thead>
+            <tbody id="top10Body">
+              <tr><td colspan="6" class="empty-cell">Scan sheets to see Top 10 analysis.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
