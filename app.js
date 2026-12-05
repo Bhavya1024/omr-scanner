@@ -10,14 +10,15 @@ const ANSWER_KEY = {
 
 const OPTIONS = ['A', 'B', 'C', 'D'];
 const STORAGE_KEY = 'gitanushilanam_2026_records_v1';
+const GEMINI_KEY_STORAGE = 'gitanushilanam_2026_gemini_key';
 
-// Canonical warped canvas geometry
-const MARKER_LEFT = 180;
-const MARKER_TOP = 260;
+// Canonical warped canvas geometry (wider right/top margin for Class, Name, School)
+const MARKER_LEFT = 200;
+const MARKER_TOP = 320;
 const MARKER_W = 800;
 const MARKER_H = 950;
-const WARP_W = 1140;
-const WARP_H = 1280;
+const WARP_W = 1280;
+const WARP_H = 1350;
 
 // =========================================================
 // 2. APPLICATION STATE
@@ -26,10 +27,9 @@ let cvReady = false;
 let ocrWorker = null;
 let currentStream = null;
 let useFrontCamera = false;
-let currentScanResponses = {}; // { 1: ['B'], 2: ['A', 'C'], ... }
+let currentScanResponses = {};
 let records = loadRecords();
 
-// DOM references
 const video = document.getElementById('video');
 const captureCanvas = document.getElementById('captureCanvas');
 const annotatedCanvas = document.getElementById('annotatedCanvas');
@@ -40,10 +40,27 @@ const scanMessage = document.getElementById('scanMessage');
 const fillThresholdInput = document.getElementById('fillThreshold');
 const thresholdVal = document.getElementById('thresholdVal');
 const reviewCard = document.getElementById('reviewCard');
+const geminiKeyInput = document.getElementById('geminiKeyInput');
 
 // =========================================================
-// 3. INITIALIZATION (OpenCV, Camera, Storage)
+// 3. INITIALIZATION (OpenCV, Camera, Optional API Key)
 // =========================================================
+geminiKeyInput.value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+
+document.getElementById('saveApiKeyBtn').addEventListener('click', () => {
+  const k = geminiKeyInput.value.trim();
+  if (k) {
+    localStorage.setItem(GEMINI_KEY_STORAGE, k);
+    setStatus('Optional AI Handwriting Boost enabled.', 'ok');
+  }
+});
+
+document.getElementById('clearApiKeyBtn').addEventListener('click', () => {
+  geminiKeyInput.value = '';
+  localStorage.removeItem(GEMINI_KEY_STORAGE);
+  setStatus('API key cleared. Using 100% offline OCR.', '');
+});
+
 window.onOpenCvReady = function () {
   if (typeof cv !== 'undefined') {
     if (cv.getBuildInformation) {
@@ -174,17 +191,17 @@ async function processCapturedCanvas() {
     // 4. Draw annotated preview
     drawAnnotatedPreview(warped, rollSpecs, allQSpecs, rollResult.markedCoords);
 
-    // 5. Crop handwritten Name, Class, School & run offline OCR (no auto-correct)
-    cropHandwritingStrips(warped);
+    // 5. Crop Name, Class, School using baseline auto-detection
+    cropHandwritingStrips(warped, gray);
     document.getElementById('inpRoll').value = rollResult.text;
 
     reviewCard.classList.remove('hidden');
     renderQuestionsEditor();
     updateScoreUI();
     reviewCard.scrollIntoView({ behavior: 'smooth' });
-    setStatus('Scan complete! Running offline text read on Name/Class/School...', 'ok');
+    setStatus('Bubbles scanned! Reading Name, Class, School...', '');
 
-    await runOfflineOcrOnFields();
+    await runTextRecognitionOnFields();
     setStatus('Ready to verify and save.', 'ok');
   } catch (err) {
     console.error(err);
@@ -197,7 +214,6 @@ async function processCapturedCanvas() {
 }
 
 function findMarkerQuad(src) {
-  // Downscale for fast, consistent marker detection
   const maxDim = 1100;
   const scale = Math.min(1, maxDim / Math.max(src.cols, src.rows));
   const w = Math.round(src.cols * scale);
@@ -236,7 +252,6 @@ function findMarkerQuad(src) {
 
       if (aspect < 0.55 || aspect > 1.8 || fillRatio < 0.58) continue;
 
-      // Verify blob center is actually dark
       const cx = Math.round(rect.x + rect.width / 2);
       const cy = Math.round(rect.y + rect.height / 2);
       const centerGray = gray.ucharPtr(cy, cx)[0];
@@ -247,7 +262,6 @@ function findMarkerQuad(src) {
 
     if (blobs.length < 10) return null;
 
-    // Find 5-point evenly-spaced collinear lines (L1..L5, M1..M5, R1..R5)
     const lines = [];
     const minLineLen = h * 0.25;
 
@@ -255,47 +269,31 @@ function findMarkerQuad(src) {
       for (let j = 0; j < blobs.length; j++) {
         if (i === j) continue;
         const a = blobs[i], b = blobs[j];
-        if (b.y <= a.y + minLineLen) continue; // enforce top-to-bottom direction
+        if (b.y <= a.y + minLineLen) continue;
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const len = Math.hypot(dx, dy);
         if (Math.abs(dx) > dy * 0.45) continue;
 
         const tol = len * 0.032;
-        const midMatches = [];
         let matchedCount = 2;
 
         for (const t of [0.25, 0.5, 0.75]) {
           const px = a.x + t * dx;
           const py = a.y + t * dy;
-          let found = false;
-          for (let k = 0; k < blobs.length; k++) {
-            const c = blobs[k];
-            if (Math.hypot(c.x - px, c.y - py) < tol) {
-              found = true;
-              break;
-            }
+          if (blobs.some(c => Math.hypot(c.x - px, c.y - py) < tol)) {
+            matchedCount++;
           }
-          if (found) matchedCount++;
-          midMatches.push(found);
         }
 
         if (matchedCount >= 4) {
-          lines.push({
-            top: a,
-            bot: b,
-            len,
-            cx: (a.x + b.x) / 2,
-            matchedCount,
-            areaScore: a.area + b.area
-          });
+          lines.push({ top: a, bot: b, len, cx: (a.x + b.x) / 2, matchedCount });
         }
       }
     }
 
     if (lines.length < 2) return null;
 
-    // Deduplicate lines with very similar endpoints
     const uniqueLines = [];
     lines.sort((p, q) => q.matchedCount - p.matchedCount || q.len - p.len);
     for (const ln of lines) {
@@ -306,7 +304,6 @@ function findMarkerQuad(src) {
       if (!dup) uniqueLines.push(ln);
     }
 
-    // Pair Left & Right 5-point columns and verify Middle column
     let bestQuad = null;
     let bestScore = -1;
 
@@ -326,7 +323,6 @@ function findMarkerQuad(src) {
         if (Math.abs(L.len - R.len) / avgH > 0.25) continue;
         if (Math.abs(topW - botW) / avgW > 0.25) continue;
 
-        // Check how many middle markers align near u=0.49
         let midHits = 0;
         const tol = avgH * 0.04;
         for (const t of [0, 0.25, 0.5, 0.75, 1]) {
@@ -531,7 +527,6 @@ function measureBubbleFill(gray, cx, cy, r) {
 
   if (innerCnt === 0 || bgVals.length === 0) return 0;
   bgVals.sort((a, b) => a - b);
-  // 75th percentile of outer ring represents clean paper brightness
   const bgRef = bgVals[Math.floor(bgVals.length * 0.75)];
   const innerMean = innerSum / innerCnt;
   return (bgRef - innerMean) / Math.max(bgRef, 45);
@@ -621,9 +616,6 @@ function evaluateResponses(responses) {
         perQuestion[q] = { status: 'wrong', delta: -0.25 };
       }
     } else {
-      // Multiple marking rule:
-      // If one is correct and other wrong -> 0
-      // If both/all markings are incorrect -> -0.25
       if (marked.includes(ans)) {
         unattempted++;
         perQuestion[q] = { status: 'multi-zero', delta: 0 };
@@ -649,7 +641,6 @@ function drawAnnotatedPreview(warped, rollSpecs, qSpecs, rollMarked) {
   try {
     const evalRes = evaluateResponses(currentScanResponses);
 
-    // Draw faint cyan guides for all Roll No bubbles, bold blue for marked
     for (const s of rollSpecs) {
       cv.circle(display, new cv.Point(Math.round(s.x), Math.round(s.y)), s.r, new cv.Scalar(180, 210, 255, 255), 1);
     }
@@ -657,18 +648,16 @@ function drawAnnotatedPreview(warped, rollSpecs, qSpecs, rollMarked) {
       cv.circle(display, new cv.Point(Math.round(m.x), Math.round(m.y)), m.r + 2, new cv.Scalar(37, 99, 235, 255), 3);
     }
 
-    // Draw question bubbles
     for (const s of qSpecs) {
       const marked = (currentScanResponses[s.q] || []).includes(s.opt);
       const qStatus = evalRes.perQuestion[s.q].status;
 
       if (marked) {
-        let color = new cv.Scalar(220, 38, 38, 255); // red = wrong
-        if (qStatus === 'correct') color = new cv.Scalar(22, 163, 74, 255); // green
-        else if (qStatus === 'multi-zero') color = new cv.Scalar(234, 88, 12, 255); // orange
+        let color = new cv.Scalar(220, 38, 38, 255);
+        if (qStatus === 'correct') color = new cv.Scalar(22, 163, 74, 255);
+        else if (qStatus === 'multi-zero') color = new cv.Scalar(234, 88, 12, 255);
         cv.circle(display, new cv.Point(Math.round(s.x), Math.round(s.y)), s.r + 2, color, 4);
       } else if (s.opt === ANSWER_KEY[s.q] && qStatus !== 'correct') {
-        // Highlight missed correct answer lightly in teal
         cv.circle(display, new cv.Point(Math.round(s.x), Math.round(s.y)), s.r, new cv.Scalar(20, 184, 166, 255), 2);
       } else {
         cv.circle(display, new cv.Point(Math.round(s.x), Math.round(s.y)), s.r, new cv.Scalar(200, 200, 200, 255), 1);
@@ -682,17 +671,41 @@ function drawAnnotatedPreview(warped, rollSpecs, qSpecs, rollMarked) {
 }
 
 // =========================================================
-// 7. HANDWRITING CROPS & OFFLINE OCR (NO AUTO-CORRECT)
+// 7. IMPROVED HANDWRITING CROPS, UNDERLINE REMOVAL & OCR
 // =========================================================
-function cropRegionToCanvas(warped, u1, v1, u2, v2, targetCanvasId) {
-  const p1 = uvToPx(u1, v1);
-  const p2 = uvToPx(u2, v2);
-  const x = Math.max(0, Math.round(p1.x));
-  const y = Math.max(0, Math.round(p1.y));
-  const w = Math.min(warped.cols - x, Math.round(p2.x - p1.x));
-  const h = Math.min(warped.rows - y, Math.round(p2.y - p1.y));
+function detectBaselineY(gray, vMin, vMax, uMin, uMax, defaultV) {
+  const pTop = uvToPx(uMin, vMin);
+  const pBot = uvToPx(uMax, vMax);
+  const x0 = Math.max(0, Math.round(pTop.x));
+  const x1 = Math.min(gray.cols - 1, Math.round(pBot.x));
+  const y0 = Math.max(0, Math.round(pTop.y));
+  const y1 = Math.min(gray.rows - 1, Math.round(pBot.y));
 
-  const roi = warped.roi(new cv.Rect(x, y, Math.max(10, w), Math.max(10, h)));
+  let bestY = Math.round(uvToPx(0, defaultV).y);
+  let bestScore = -1;
+
+  for (let y = y0; y <= y1; y++) {
+    const rowPtr = gray.ucharPtr(y);
+    let darkCount = 0;
+    for (let x = x0; x <= x1; x++) {
+      if (rowPtr[x] < 165) darkCount++;
+    }
+    // Look for a thin horizontal rule line spanning a wide region
+    if (darkCount > (x1 - x0) * 0.45 && darkCount > bestScore) {
+      bestScore = darkCount;
+      bestY = y;
+    }
+  }
+  return bestY;
+}
+
+function cropRectToCanvas(warped, x0, y0, x1, y1, targetCanvasId) {
+  const sx = Math.max(0, Math.round(x0));
+  const sy = Math.max(0, Math.round(y0));
+  const sw = Math.min(warped.cols - sx, Math.max(10, Math.round(x1 - sx)));
+  const sh = Math.min(warped.rows - sy, Math.max(10, Math.round(y1 - sy)));
+
+  const roi = warped.roi(new cv.Rect(sx, sy, sw, sh));
   const outCanvas = document.getElementById(targetCanvasId);
   try {
     cv.imshow(outCanvas, roi);
@@ -701,11 +714,97 @@ function cropRegionToCanvas(warped, u1, v1, u2, v2, targetCanvasId) {
   }
 }
 
-function cropHandwritingStrips(warped) {
-  // Generous regions covering the handwritten lines above the marker grid
-  cropRegionToCanvas(warped, -0.04, -0.145, 0.62, -0.068, 'cropName');
-  cropRegionToCanvas(warped, 0.84, -0.145, 1.18, -0.068, 'cropClass');
-  cropRegionToCanvas(warped, -0.04, -0.082, 0.85, -0.015, 'cropSchool');
+function cropHandwritingStrips(warped, gray) {
+  // Locate the exact horizontal underlines for Name/Class and School
+  const nameLineY = detectBaselineY(gray, -0.148, -0.098, 0.02, 0.72, -0.120);
+  const schoolLineY = detectBaselineY(gray, -0.096, -0.048, 0.02, 0.85, -0.072);
+
+  const lineHeight = 42;
+  const descenderPad = 7;
+
+  // Name: starts after "Name: -" (u=-0.02) up to u=0.78
+  const nameLeft = uvToPx(-0.02, 0).x;
+  const nameRight = uvToPx(0.78, 0).x;
+  cropRectToCanvas(warped, nameLeft, nameLineY - lineHeight, nameRight, nameLineY + descenderPad, 'cropName');
+
+  // Class: starts after "Class: -" (u=0.97) up to u=1.30
+  const classLeft = uvToPx(0.97, 0).x;
+  const classRight = uvToPx(1.30, 0).x;
+  cropRectToCanvas(warped, classLeft, nameLineY - lineHeight, classRight, nameLineY + descenderPad, 'cropClass');
+
+  // School: starts after "School: -" (u=-0.02) up to u=0.95
+  const schoolLeft = uvToPx(-0.02, 0).x;
+  const schoolRight = uvToPx(0.95, 0).x;
+  cropRectToCanvas(warped, schoolLeft, schoolLineY - lineHeight, schoolRight, schoolLineY + descenderPad, 'cropSchool');
+}
+
+function buildCleanedOcrCanvas(sourceCanvasId) {
+  const srcCanvas = document.getElementById(sourceCanvasId);
+  const outCanvas = document.createElement('canvas');
+
+  let src = null, gray = null, up = null, blur = null, binInv = null;
+  let hKernel = null, hLines = null, hDilate = null, vDilateKernel = null;
+  let noLine = null, closeKernel = null, bridged = null, invOut = null, padded = null;
+
+  try {
+    src = cv.imread(srcCanvas);
+    gray = new cv.Mat();
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+
+    // 1. Upscale 3x for crisp stroke separation
+    up = new cv.Mat();
+    cv.resize(gray, up, new cv.Size(gray.cols * 3, gray.rows * 3), 0, 0, cv.INTER_CUBIC);
+
+    // 2. Smooth light sensor noise & adaptive threshold (white ink on black bg)
+    blur = new cv.Mat();
+    cv.GaussianBlur(up, blur, new cv.Size(3, 3), 0);
+
+    binInv = new cv.Mat();
+    cv.adaptiveThreshold(blur, binInv, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 45, 12);
+
+    // 3. Extract continuous horizontal underline and remove it cleanly
+    const kernelW = Math.max(40, Math.round(up.cols * 0.16));
+    hKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kernelW, 1));
+    hLines = new cv.Mat();
+    cv.morphologyEx(binInv, hLines, cv.MORPH_OPEN, hKernel);
+
+    vDilateKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(1, 3));
+    hDilate = new cv.Mat();
+    cv.dilate(hLines, hDilate, vDilateKernel);
+
+    noLine = new cv.Mat();
+    cv.subtract(binInv, hDilate, noLine);
+
+    // 4. Bridge any 2-3px vertical stroke gaps caused by subtracting the thin underline
+    closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(1, 5));
+    bridged = new cv.Mat();
+    cv.morphologyEx(noLine, bridged, cv.MORPH_CLOSE, closeKernel);
+
+    // 5. Invert back to black text on pure white paper + add 28px white padding
+    invOut = new cv.Mat();
+    cv.bitwise_not(bridged, invOut);
+
+    padded = new cv.Mat();
+    cv.copyMakeBorder(invOut, padded, 28, 28, 28, 28, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
+
+    cv.imshow(outCanvas, padded);
+    return outCanvas;
+  } finally {
+    if (src) src.delete();
+    if (gray) gray.delete();
+    if (up) up.delete();
+    if (blur) blur.delete();
+    if (binInv) binInv.delete();
+    if (hKernel) hKernel.delete();
+    if (hLines) hLines.delete();
+    if (hDilate) hDilate.delete();
+    if (vDilateKernel) vDilateKernel.delete();
+    if (noLine) noLine.delete();
+    if (closeKernel) closeKernel.delete();
+    if (bridged) bridged.delete();
+    if (invOut) invOut.delete();
+    if (padded) padded.delete();
+  }
 }
 
 async function getOcrWorker() {
@@ -715,35 +814,92 @@ async function getOcrWorker() {
   pill.className = 'pill pill-loading';
 
   ocrWorker = await Tesseract.createWorker('eng');
-  // Disable dictionary/bigram auto-correction so names are read literally
   await ocrWorker.setParameters({
     tessedit_enable_doc_dict: '0',
     tessedit_enable_bigram_correction: '0',
     load_system_dawg: '0',
     load_freq_dawg: '0',
-    tessedit_pageseg_mode: '7'
+    preserve_interword_spaces: '1',
+    user_defined_dpi: '300',
+    tessedit_pageseg_mode: '7',
+    tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .()-'/"
   });
 
-  pill.textContent = 'OCR Ready';
+  pill.textContent = 'Offline OCR Ready';
   pill.className = 'pill pill-ready';
   return ocrWorker;
 }
 
-async function recognizeCanvasLiterally(canvasId) {
+async function recognizeCanvasOffline(canvasId) {
   const worker = await getOcrWorker();
-  const canvas = document.getElementById(canvasId);
-  const { data } = await worker.recognize(canvas);
-  // Clean only line breaks & stray edge symbols, never auto-correct words
-  return (data.text || '').replace(/[\r\n]+/g, ' ').replace(/^[|_~\-:\s]+|[|_~\-:\s]+$/g, '').trim();
+  const cleanedCanvas = buildCleanedOcrCanvas(canvasId);
+  const { data } = await worker.recognize(cleanedCanvas);
+  return (data.text || '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[|_~\-:\s]+|[|_~\-:\s]+$/g, '')
+    .trim();
 }
 
-async function runOfflineOcrOnFields() {
+async function recognizeWithOptionalGemini(apiKey) {
+  const toBase64 = (id) => document.getElementById(id).toDataURL('image/png').split(',')[1];
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const payload = {
+    contents: [{
+      parts: [
+        {
+          text: "Transcribe the handwritten text in these 3 cropped OMR form strips (1: Name, 2: Class, 3: School). IMPORTANT: Transcribe literally character-by-character as written; DO NOT auto-correct or change spelling of names or schools. If a strip is blank, return empty string \"\". Return ONLY valid JSON: {\"name\":\"...\",\"className\":\"...\",\"school\":\"...\"}"
+        },
+        { inline_data: { mime_type: 'image/png', data: toBase64('cropName') } },
+        { inline_data: { mime_type: 'image/png', data: toBase64('cropClass') } },
+        { inline_data: { mime_type: 'image/png', data: toBase64('cropSchool') } }
+      ]
+    }],
+    generationConfig: {
+      temperature: 0,
+      responseMimeType: 'application/json'
+    }
+  };
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!resp.ok) throw new Error('Gemini API error ' + resp.status);
+  const data = await resp.json();
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  return JSON.parse(text);
+}
+
+async function runTextRecognitionOnFields() {
+  const apiKey = (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+
+  if (apiKey) {
+    try {
+      const pill = document.getElementById('ocrStatus');
+      pill.textContent = 'AI Reading...';
+      pill.className = 'pill pill-loading';
+      const parsed = await recognizeWithOptionalGemini(apiKey);
+      document.getElementById('inpName').value = (parsed.name || '').trim();
+      document.getElementById('inpClass').value = (parsed.className || '').trim();
+      document.getElementById('inpSchool').value = (parsed.school || '').trim();
+      pill.textContent = 'AI OCR Ready';
+      pill.className = 'pill pill-ready';
+      return;
+    } catch (err) {
+      console.warn('Optional Gemini OCR failed, falling back to offline OCR:', err);
+    }
+  }
+
   try {
-    const [nameTxt, classTxt, schoolTxt] = await Promise.all([
-      recognizeCanvasLiterally('cropName'),
-      recognizeCanvasLiterally('cropClass'),
-      recognizeCanvasLiterally('cropSchool')
-    ]);
+    // Run sequentially on the single Tesseract worker to avoid worker contention
+    const nameTxt = await recognizeCanvasOffline('cropName');
+    const classTxt = await recognizeCanvasOffline('cropClass');
+    const schoolTxt = await recognizeCanvasOffline('cropSchool');
+
     document.getElementById('inpName').value = nameTxt || '';
     document.getElementById('inpClass').value = classTxt || '';
     document.getElementById('inpSchool').value = schoolTxt || '';
@@ -904,7 +1060,6 @@ function renderRecordsTable() {
     tbody.appendChild(tr);
   });
 
-  // Render Top 10 Preview
   const top10 = getSortedTop10();
   top10Body.innerHTML = '';
   top10.forEach((r, idx) => {
@@ -956,7 +1111,6 @@ document.getElementById('exportExcelBtn').addEventListener('click', () => {
     ]);
   }
 
-  // Blank rows before analysis section at the end of the sheet
   aoa.push([]);
   aoa.push([]);
 
@@ -987,20 +1141,19 @@ document.getElementById('exportExcelBtn').addEventListener('click', () => {
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws['!cols'] = [
-    { wch: 12 }, // Roll No / Rank
-    { wch: 24 }, // Name / Roll No
-    { wch: 14 }, // Class / Name
-    { wch: 24 }, // School / Class
-    { wch: 14 }, // Correct / School
-    { wch: 12 }, // Incorrect / Correct
-    { wch: 13 }, // Unattempted / Incorrect
-    { wch: 13 }, // Total Score / Unattempted
-    { wch: 13 }  // Top 10 Total Score
+    { wch: 12 },
+    { wch: 24 },
+    { wch: 14 },
+    { wch: 24 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 13 },
+    { wch: 13 },
+    { wch: 13 }
   ];
 
   XLSX.utils.book_append_sheet(wb, ws, 'Gitanushilanam 2026');
   XLSX.writeFile(wb, 'Gitanushilanam_2026_Results.xlsx');
 });
 
-// Initial render on page load
 renderRecordsTable();
