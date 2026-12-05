@@ -20,7 +20,7 @@
     </div>
     <div class="status-pills">
       <span id="cvStatus" class="pill pill-loading">Loading Vision...</span>
-      <span id="ocrStatus" class="pill pill-idle">OCR Ready on Scan</span>
+      <span id="ocrStatus" class="pill pill-idle">Offline OCR Ready</span>
     </div>
   </header>
 
@@ -54,6 +54,19 @@
           <input type="file" id="fileInput" accept="image/*" hidden />
         </label>
       </div>
+
+      <details class="ai-settings">
+        <summary>Optional: Boost Handwriting Accuracy (Free Gemini API Key)</summary>
+        <div class="ai-settings-body">
+          <p class="hint-text">Leave blank to use 100% offline OCR. Paste a Gemini API key only if you want AI transcription for difficult cursive handwriting (names are still never auto-corrected).</p>
+          <div class="api-row">
+            <input type="password" id="geminiKeyInput" placeholder="Paste optional Gemini API key..." />
+            <button type="button" id="saveApiKeyBtn" class="btn btn-secondary">Save Key</button>
+            <button type="button" id="clearApiKeyBtn" class="btn btn-danger-outline">Clear</button>
+          </div>
+        </div>
+      </details>
+
       <p id="scanMessage" class="hint-text">Hold the phone flat over the sheet in good lighting so all 15 black square markers are visible.</p>
     </section>
 
