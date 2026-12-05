@@ -26,6 +26,7 @@ const WARP_H = 1350;
 let cvReady = false;
 let currentStream = null;
 let useFrontCamera = false;
+let torchEnabled = false;
 let currentScanResponses = {};
 let records = loadRecords();
 
@@ -34,6 +35,7 @@ const captureCanvas = document.getElementById('captureCanvas');
 const annotatedCanvas = document.getElementById('annotatedCanvas');
 const captureBtn = document.getElementById('captureBtn');
 const startCamBtn = document.getElementById('startCamBtn');
+const flashBtn = document.getElementById('flashBtn');
 const fileInput = document.getElementById('fileInput');
 const scanMessage = document.getElementById('scanMessage');
 const fillThresholdInput = document.getElementById('fillThreshold');
@@ -42,7 +44,7 @@ const reviewCard = document.getElementById('reviewCard');
 const geminiKeyInput = document.getElementById('geminiKeyInput');
 
 // =========================================================
-// 3. INITIALIZATION (OpenCV, Camera, Optional API Key)
+// 3. INITIALIZATION (OpenCV, Camera, Flash, Optional API Key)
 // =========================================================
 geminiKeyInput.value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
 updateOcrBadge();
@@ -102,6 +104,79 @@ startCamBtn.addEventListener('click', () => {
   startCamera();
 });
 
+if (flashBtn) {
+  flashBtn.addEventListener('click', async () => {
+    await applyTorch(!torchEnabled);
+  });
+}
+
+function updateFlashBtnUI(supported) {
+  if (!flashBtn) return;
+  flashBtn.disabled = !supported;
+  if (!supported) {
+    torchEnabled = false;
+    flashBtn.textContent = 'Flash: N/A';
+    flashBtn.className = 'btn btn-outline';
+    return;
+  }
+  if (torchEnabled) {
+    flashBtn.textContent = 'Flash: ON';
+    flashBtn.className = 'btn btn-flash-on';
+  } else {
+    flashBtn.textContent = 'Flash: OFF';
+    flashBtn.className = 'btn btn-outline';
+  }
+}
+
+async function applyTorch(enable) {
+  if (!currentStream) return false;
+  const [track] = currentStream.getVideoTracks();
+  if (!track) return false;
+
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  if (!caps.torch) {
+    updateFlashBtnUI(false);
+    setStatus('Flash/Torch is not supported on this camera/browser (best supported on Android Chrome rear camera).', 'error');
+    return false;
+  }
+
+  try {
+    await track.applyConstraints({ advanced: [{ torch: enable }] });
+    torchEnabled = enable;
+    updateFlashBtnUI(true);
+    setStatus(enable ? 'Flash ON — it will stay on for your entire sheet set.' : 'Flash turned OFF.', 'ok');
+    return true;
+  } catch (err) {
+    console.warn('Torch constraint error:', err);
+    torchEnabled = false;
+    updateFlashBtnUI(true);
+    setStatus('Could not toggle flash on this device.', 'error');
+    return false;
+  }
+}
+
+function checkFlashSupportAndRestore() {
+  if (!currentStream) {
+    updateFlashBtnUI(false);
+    return;
+  }
+  const [track] = currentStream.getVideoTracks();
+  const caps = (track && track.getCapabilities) ? track.getCapabilities() : {};
+  const supported = !!caps.torch;
+
+  if (!supported || useFrontCamera) {
+    updateFlashBtnUI(false);
+    return;
+  }
+
+  updateFlashBtnUI(true);
+  if (torchEnabled) {
+    applyTorch(true);
+  }
+}
+
+video.addEventListener('loadedmetadata', checkFlashSupportAndRestore);
+
 async function startCamera() {
   try {
     if (currentStream) {
@@ -117,8 +192,10 @@ async function startCamera() {
     };
     currentStream = await navigator.mediaDevices.getUserMedia(constraints);
     video.srcObject = currentStream;
+    checkFlashSupportAndRestore();
     setStatus('Camera active. Align full OMR sheet inside frame and tap Capture.', '');
   } catch (err) {
+    updateFlashBtnUI(false);
     setStatus('Camera unavailable or permission denied. You can still use "Upload Photo".', 'error');
   }
 }
@@ -732,17 +809,14 @@ function cropHandwritingStrips(warped, gray) {
   const lineHeight = 44;
   const descenderPad = 8;
 
-  // Name: starts slightly left (-0.055) so full first letter is captured
   const nameLeft = uvToPx(-0.055, 0).x;
   const nameRight = uvToPx(0.76, 0).x;
   cropRectToCanvas(warped, nameLeft, nameLineY - lineHeight, nameRight, nameLineY + descenderPad, 'cropName');
 
-  // Class: starts after "Class: -" (u=1.07)
   const classLeft = uvToPx(1.07, 0).x;
   const classRight = uvToPx(1.34, 0).x;
   cropRectToCanvas(warped, classLeft, nameLineY - lineHeight, classRight, nameLineY + descenderPad, 'cropClass');
 
-  // School: starts slightly left (-0.055) so full first letter is captured
   const schoolLeft = uvToPx(-0.055, 0).x;
   const schoolRight = uvToPx(0.95, 0).x;
   cropRectToCanvas(warped, schoolLeft, schoolLineY - lineHeight, schoolRight, schoolLineY + descenderPad, 'cropSchool');
@@ -791,7 +865,6 @@ async function runTextRecognitionOnFields() {
   const inpSchool = document.getElementById('inpSchool');
 
   if (!apiKey) {
-    // Leave clean for fast manual entry while viewing the cropped handwriting strips
     inpName.value = '';
     inpClass.value = '';
     inpSchool.value = '';
