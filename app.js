@@ -12,7 +12,7 @@ const OPTIONS = ['A', 'B', 'C', 'D'];
 const STORAGE_KEY = 'gitanushilanam_2026_records_v1';
 const GEMINI_KEY_STORAGE = 'gitanushilanam_2026_gemini_key';
 
-// Canonical warped canvas geometry (wider right/top margin for Class, Name, School)
+// Canonical warped canvas geometry
 const MARKER_LEFT = 200;
 const MARKER_TOP = 320;
 const MARKER_W = 800;
@@ -24,7 +24,6 @@ const WARP_H = 1350;
 // 2. APPLICATION STATE
 // =========================================================
 let cvReady = false;
-let ocrWorker = null;
 let currentStream = null;
 let useFrontCamera = false;
 let currentScanResponses = {};
@@ -46,19 +45,34 @@ const geminiKeyInput = document.getElementById('geminiKeyInput');
 // 3. INITIALIZATION (OpenCV, Camera, Optional API Key)
 // =========================================================
 geminiKeyInput.value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+updateOcrBadge();
+
+function updateOcrBadge() {
+  const pill = document.getElementById('ocrStatus');
+  const hasKey = !!(localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+  if (hasKey) {
+    pill.textContent = 'AI Handwriting ON';
+    pill.className = 'pill pill-ready';
+  } else {
+    pill.textContent = 'Manual Entry (No API Key)';
+    pill.className = 'pill pill-idle';
+  }
+}
 
 document.getElementById('saveApiKeyBtn').addEventListener('click', () => {
   const k = geminiKeyInput.value.trim();
   if (k) {
     localStorage.setItem(GEMINI_KEY_STORAGE, k);
-    setStatus('Optional AI Handwriting Boost enabled.', 'ok');
+    updateOcrBadge();
+    setStatus('AI Handwriting Reader enabled!', 'ok');
   }
 });
 
 document.getElementById('clearApiKeyBtn').addEventListener('click', () => {
   geminiKeyInput.value = '';
   localStorage.removeItem(GEMINI_KEY_STORAGE);
-  setStatus('API key cleared. Using 100% offline OCR.', '');
+  updateOcrBadge();
+  setStatus('API key cleared. Handwriting fields will be left clean for quick manual typing.', '');
 });
 
 window.onOpenCvReady = function () {
@@ -191,7 +205,7 @@ async function processCapturedCanvas() {
     // 4. Draw annotated preview
     drawAnnotatedPreview(warped, rollSpecs, allQSpecs, rollResult.markedCoords);
 
-    // 5. Crop Name, Class, School using baseline auto-detection
+    // 5. Crop Name, Class, School cleanly
     cropHandwritingStrips(warped, gray);
     document.getElementById('inpRoll').value = rollResult.text;
 
@@ -199,10 +213,8 @@ async function processCapturedCanvas() {
     renderQuestionsEditor();
     updateScoreUI();
     reviewCard.scrollIntoView({ behavior: 'smooth' });
-    setStatus('Bubbles scanned! Reading Name, Class, School...', '');
 
     await runTextRecognitionOnFields();
-    setStatus('Ready to verify and save.', 'ok');
   } catch (err) {
     console.error(err);
     setStatus('Scan failed: ' + err.message, 'error');
@@ -671,7 +683,7 @@ function drawAnnotatedPreview(warped, rollSpecs, qSpecs, rollMarked) {
 }
 
 // =========================================================
-// 7. IMPROVED HANDWRITING CROPS, UNDERLINE REMOVAL & OCR
+// 7. HANDWRITING CROPS & OPTIONAL AI VISION READER
 // =========================================================
 function detectBaselineY(gray, vMin, vMax, uMin, uMax, defaultV) {
   const pTop = uvToPx(uMin, vMin);
@@ -690,7 +702,6 @@ function detectBaselineY(gray, vMin, vMax, uMin, uMax, defaultV) {
     for (let x = x0; x <= x1; x++) {
       if (rowPtr[x] < 165) darkCount++;
     }
-    // Look for a thin horizontal rule line spanning a wide region
     if (darkCount > (x1 - x0) * 0.45 && darkCount > bestScore) {
       bestScore = darkCount;
       bestY = y;
@@ -715,130 +726,26 @@ function cropRectToCanvas(warped, x0, y0, x1, y1, targetCanvasId) {
 }
 
 function cropHandwritingStrips(warped, gray) {
-  // Locate the exact horizontal underlines for Name/Class and School
   const nameLineY = detectBaselineY(gray, -0.148, -0.098, 0.02, 0.72, -0.120);
   const schoolLineY = detectBaselineY(gray, -0.096, -0.048, 0.02, 0.85, -0.072);
 
-  const lineHeight = 42;
-  const descenderPad = 7;
+  const lineHeight = 44;
+  const descenderPad = 8;
 
-  // Name: starts after "Name: -" (u=-0.02) up to u=0.78
-  const nameLeft = uvToPx(-0.02, 0).x;
-  const nameRight = uvToPx(0.78, 0).x;
+  // Name: starts slightly left (-0.055) so full first letter is captured
+  const nameLeft = uvToPx(-0.055, 0).x;
+  const nameRight = uvToPx(0.76, 0).x;
   cropRectToCanvas(warped, nameLeft, nameLineY - lineHeight, nameRight, nameLineY + descenderPad, 'cropName');
 
-  // Class: starts after "Class: -" (u=0.97) up to u=1.30
-  const classLeft = uvToPx(0.97, 0).x;
-  const classRight = uvToPx(1.30, 0).x;
+  // Class: starts after "Class: -" (u=1.07)
+  const classLeft = uvToPx(1.07, 0).x;
+  const classRight = uvToPx(1.34, 0).x;
   cropRectToCanvas(warped, classLeft, nameLineY - lineHeight, classRight, nameLineY + descenderPad, 'cropClass');
 
-  // School: starts after "School: -" (u=-0.02) up to u=0.95
-  const schoolLeft = uvToPx(-0.02, 0).x;
+  // School: starts slightly left (-0.055) so full first letter is captured
+  const schoolLeft = uvToPx(-0.055, 0).x;
   const schoolRight = uvToPx(0.95, 0).x;
   cropRectToCanvas(warped, schoolLeft, schoolLineY - lineHeight, schoolRight, schoolLineY + descenderPad, 'cropSchool');
-}
-
-function buildCleanedOcrCanvas(sourceCanvasId) {
-  const srcCanvas = document.getElementById(sourceCanvasId);
-  const outCanvas = document.createElement('canvas');
-
-  let src = null, gray = null, up = null, blur = null, binInv = null;
-  let hKernel = null, hLines = null, hDilate = null, vDilateKernel = null;
-  let noLine = null, closeKernel = null, bridged = null, invOut = null, padded = null;
-
-  try {
-    src = cv.imread(srcCanvas);
-    gray = new cv.Mat();
-    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-
-    // 1. Upscale 3x for crisp stroke separation
-    up = new cv.Mat();
-    cv.resize(gray, up, new cv.Size(gray.cols * 3, gray.rows * 3), 0, 0, cv.INTER_CUBIC);
-
-    // 2. Smooth light sensor noise & adaptive threshold (white ink on black bg)
-    blur = new cv.Mat();
-    cv.GaussianBlur(up, blur, new cv.Size(3, 3), 0);
-
-    binInv = new cv.Mat();
-    cv.adaptiveThreshold(blur, binInv, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 45, 12);
-
-    // 3. Extract continuous horizontal underline and remove it cleanly
-    const kernelW = Math.max(40, Math.round(up.cols * 0.16));
-    hKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kernelW, 1));
-    hLines = new cv.Mat();
-    cv.morphologyEx(binInv, hLines, cv.MORPH_OPEN, hKernel);
-
-    vDilateKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(1, 3));
-    hDilate = new cv.Mat();
-    cv.dilate(hLines, hDilate, vDilateKernel);
-
-    noLine = new cv.Mat();
-    cv.subtract(binInv, hDilate, noLine);
-
-    // 4. Bridge any 2-3px vertical stroke gaps caused by subtracting the thin underline
-    closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(1, 5));
-    bridged = new cv.Mat();
-    cv.morphologyEx(noLine, bridged, cv.MORPH_CLOSE, closeKernel);
-
-    // 5. Invert back to black text on pure white paper + add 28px white padding
-    invOut = new cv.Mat();
-    cv.bitwise_not(bridged, invOut);
-
-    padded = new cv.Mat();
-    cv.copyMakeBorder(invOut, padded, 28, 28, 28, 28, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
-
-    cv.imshow(outCanvas, padded);
-    return outCanvas;
-  } finally {
-    if (src) src.delete();
-    if (gray) gray.delete();
-    if (up) up.delete();
-    if (blur) blur.delete();
-    if (binInv) binInv.delete();
-    if (hKernel) hKernel.delete();
-    if (hLines) hLines.delete();
-    if (hDilate) hDilate.delete();
-    if (vDilateKernel) vDilateKernel.delete();
-    if (noLine) noLine.delete();
-    if (closeKernel) closeKernel.delete();
-    if (bridged) bridged.delete();
-    if (invOut) invOut.delete();
-    if (padded) padded.delete();
-  }
-}
-
-async function getOcrWorker() {
-  if (ocrWorker) return ocrWorker;
-  const pill = document.getElementById('ocrStatus');
-  pill.textContent = 'Loading OCR...';
-  pill.className = 'pill pill-loading';
-
-  ocrWorker = await Tesseract.createWorker('eng');
-  await ocrWorker.setParameters({
-    tessedit_enable_doc_dict: '0',
-    tessedit_enable_bigram_correction: '0',
-    load_system_dawg: '0',
-    load_freq_dawg: '0',
-    preserve_interword_spaces: '1',
-    user_defined_dpi: '300',
-    tessedit_pageseg_mode: '7',
-    tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .()-'/"
-  });
-
-  pill.textContent = 'Offline OCR Ready';
-  pill.className = 'pill pill-ready';
-  return ocrWorker;
-}
-
-async function recognizeCanvasOffline(canvasId) {
-  const worker = await getOcrWorker();
-  const cleanedCanvas = buildCleanedOcrCanvas(canvasId);
-  const { data } = await worker.recognize(cleanedCanvas);
-  return (data.text || '')
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/^[|_~\-:\s]+|[|_~\-:\s]+$/g, '')
-    .trim();
 }
 
 async function recognizeWithOptionalGemini(apiKey) {
@@ -849,7 +756,7 @@ async function recognizeWithOptionalGemini(apiKey) {
     contents: [{
       parts: [
         {
-          text: "Transcribe the handwritten text in these 3 cropped OMR form strips (1: Name, 2: Class, 3: School). IMPORTANT: Transcribe literally character-by-character as written; DO NOT auto-correct or change spelling of names or schools. If a strip is blank, return empty string \"\". Return ONLY valid JSON: {\"name\":\"...\",\"className\":\"...\",\"school\":\"...\"}"
+          text: "Transcribe the handwritten text in these 3 cropped OMR form strips (Image 1: Student Name, Image 2: Class, Image 3: School). IMPORTANT: Transcribe literally character-by-character as written; DO NOT auto-correct or change spelling of names or schools. Ignore any stray printed label fragments. If a strip has no handwriting, return empty string \"\". Return ONLY valid JSON: {\"name\":\"...\",\"className\":\"...\",\"school\":\"...\"}"
         },
         { inline_data: { mime_type: 'image/png', data: toBase64('cropName') } },
         { inline_data: { mime_type: 'image/png', data: toBase64('cropClass') } },
@@ -857,7 +764,6 @@ async function recognizeWithOptionalGemini(apiKey) {
       ]
     }],
     generationConfig: {
-      temperature: 0,
       responseMimeType: 'application/json'
     }
   };
@@ -868,7 +774,11 @@ async function recognizeWithOptionalGemini(apiKey) {
     body: JSON.stringify(payload)
   });
 
-  if (!resp.ok) throw new Error('Gemini API error ' + resp.status);
+  if (!resp.ok) {
+    const errBody = await resp.text();
+    throw new Error(`API ${resp.status}: ${errBody.slice(0, 120)}`);
+  }
+
   const data = await resp.json();
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   return JSON.parse(text);
@@ -876,35 +786,41 @@ async function recognizeWithOptionalGemini(apiKey) {
 
 async function runTextRecognitionOnFields() {
   const apiKey = (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+  const inpName = document.getElementById('inpName');
+  const inpClass = document.getElementById('inpClass');
+  const inpSchool = document.getElementById('inpSchool');
 
-  if (apiKey) {
-    try {
-      const pill = document.getElementById('ocrStatus');
-      pill.textContent = 'AI Reading...';
-      pill.className = 'pill pill-loading';
-      const parsed = await recognizeWithOptionalGemini(apiKey);
-      document.getElementById('inpName').value = (parsed.name || '').trim();
-      document.getElementById('inpClass').value = (parsed.className || '').trim();
-      document.getElementById('inpSchool').value = (parsed.school || '').trim();
-      pill.textContent = 'AI OCR Ready';
-      pill.className = 'pill pill-ready';
-      return;
-    } catch (err) {
-      console.warn('Optional Gemini OCR failed, falling back to offline OCR:', err);
-    }
+  if (!apiKey) {
+    // Leave clean for fast manual entry while viewing the cropped handwriting strips
+    inpName.value = '';
+    inpClass.value = '';
+    inpSchool.value = '';
+    setStatus('Bubbles & score ready! Type Name, Class, School from the previews (or paste a free Gemini key above for automatic handwriting reading).', 'ok');
+    return;
   }
 
+  const pill = document.getElementById('ocrStatus');
   try {
-    // Run sequentially on the single Tesseract worker to avoid worker contention
-    const nameTxt = await recognizeCanvasOffline('cropName');
-    const classTxt = await recognizeCanvasOffline('cropClass');
-    const schoolTxt = await recognizeCanvasOffline('cropSchool');
+    pill.textContent = 'AI Reading...';
+    pill.className = 'pill pill-loading';
+    setStatus('Bubbles scanned! Reading handwritten Name, Class, School via AI...', '');
 
-    document.getElementById('inpName').value = nameTxt || '';
-    document.getElementById('inpClass').value = classTxt || '';
-    document.getElementById('inpSchool').value = schoolTxt || '';
+    const parsed = await recognizeWithOptionalGemini(apiKey);
+    inpName.value = (parsed.name || '').trim();
+    inpClass.value = (parsed.className || '').trim();
+    inpSchool.value = (parsed.school || '').trim();
+
+    pill.textContent = 'AI Handwriting ON';
+    pill.className = 'pill pill-ready';
+    setStatus('Scan complete! Verify fields and tap Save.', 'ok');
   } catch (err) {
-    console.warn('Offline OCR skipped:', err);
+    console.error('Gemini OCR failed:', err);
+    inpName.value = '';
+    inpClass.value = '';
+    inpSchool.value = '';
+    pill.textContent = 'AI Error (Check Key)';
+    pill.className = 'pill pill-loading';
+    setStatus('Bubbles scanned, but AI handwriting read failed (' + err.message + '). You can type Name/Class/School manually.', 'error');
   }
 }
 
