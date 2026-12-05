@@ -36,20 +36,10 @@ body {
   gap: 10px;
 }
 
-.app-header h1 {
-  font-size: 1.2rem;
-}
+.app-header h1 { font-size: 1.2rem; }
+.subtitle { font-size: 0.85rem; color: #94a3b8; }
 
-.subtitle {
-  font-size: 0.85rem;
-  color: #94a3b8;
-}
-
-.status-pills {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
+.status-pills { display: flex; gap: 8px; flex-wrap: wrap; }
 
 .pill {
   font-size: 0.75rem;
@@ -90,9 +80,7 @@ body {
   margin-bottom: 12px;
 }
 
-.card-header h2 {
-  font-size: 1.1rem;
-}
+.card-header h2 { font-size: 1.1rem; }
 
 .sensitivity-wrap {
   display: flex;
@@ -171,16 +159,47 @@ body {
   transition: opacity 0.15s;
 }
 
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-primary { background: var(--primary); color: #fff; }
 .btn-secondary { background: #334155; color: #fff; }
 .btn-success { background: var(--success); color: #fff; }
 .btn-outline { background: #fff; color: var(--primary); border: 1.5px solid var(--primary); }
 .btn-danger-outline { background: #fff; color: var(--danger); border: 1.5px solid var(--danger); }
+
+.ai-settings {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: #f8fafc;
+}
+
+.ai-settings summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.ai-settings-body {
+  margin-top: 8px;
+}
+
+.api-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.api-row input {
+  flex: 1;
+  min-width: 200px;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.88rem;
+}
 
 .hint-text {
   margin-top: 8px;
@@ -246,7 +265,7 @@ body {
 
 .crop-preview {
   width: 100%;
-  max-height: 46px;
+  max-height: 54px;
   object-fit: contain;
   background: #f8fafc;
   border: 1px solid var(--border);
@@ -299,7 +318,6 @@ body {
 }
 
 .q-num { font-weight: 700; min-width: 26px; }
-
 .q-opts { display: flex; gap: 4px; }
 
 .opt-btn {
@@ -364,11 +382,5 @@ th {
   font-size: 0.78rem;
 }
 
-.top10-section {
-  margin-top: 18px;
-}
-
-.top10-section h3 {
-  font-size: 0.98rem;
-  margin-bottom: 8px;
-}
+.top10-section { margin-top: 18px; }
+.top10-section h3 { font-size: 0.98rem; margin-bottom: 8px; }
