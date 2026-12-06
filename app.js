@@ -27,6 +27,7 @@ let cvReady = false;
 let currentStream = null;
 let useFrontCamera = false;
 let torchEnabled = false;
+let preferredBackDeviceId = null;
 let currentScanResponses = {};
 let records = loadRecords();
 
@@ -106,20 +107,21 @@ startCamBtn.addEventListener('click', () => {
 
 if (flashBtn) {
   flashBtn.addEventListener('click', async () => {
-    await applyTorch(!torchEnabled);
+    await toggleFlash(!torchEnabled);
   });
 }
 
-function updateFlashBtnUI(supported) {
+function updateFlashBtnUI(enabled, available = true) {
   if (!flashBtn) return;
-  flashBtn.disabled = !supported;
-  if (!supported) {
+  if (!currentStream || useFrontCamera || !available) {
     torchEnabled = false;
-    flashBtn.textContent = 'Flash: N/A';
+    flashBtn.disabled = true;
+    flashBtn.textContent = available ? 'Flash: OFF' : 'Flash: N/A';
     flashBtn.className = 'btn btn-outline';
     return;
   }
-  if (torchEnabled) {
+  flashBtn.disabled = false;
+  if (enabled) {
     flashBtn.textContent = 'Flash: ON';
     flashBtn.className = 'btn btn-flash-on';
   } else {
@@ -128,74 +130,168 @@ function updateFlashBtnUI(supported) {
   }
 }
 
-async function applyTorch(enable) {
-  if (!currentStream) return false;
-  const [track] = currentStream.getVideoTracks();
+async function tryApplyTorch(track, enable) {
   if (!track) return false;
-
-  const caps = track.getCapabilities ? track.getCapabilities() : {};
-  if (!caps.torch) {
-    updateFlashBtnUI(false);
-    setStatus('Flash/Torch is not supported on this camera/browser (best supported on Android Chrome rear camera).', 'error');
-    return false;
-  }
-
   try {
     await track.applyConstraints({ advanced: [{ torch: enable }] });
-    torchEnabled = enable;
-    updateFlashBtnUI(true);
-    setStatus(enable ? 'Flash ON — it will stay on for your entire sheet set.' : 'Flash turned OFF.', 'ok');
     return true;
-  } catch (err) {
-    console.warn('Torch constraint error:', err);
-    torchEnabled = false;
-    updateFlashBtnUI(true);
-    setStatus('Could not toggle flash on this device.', 'error');
+  } catch {
     return false;
   }
 }
 
-function checkFlashSupportAndRestore() {
-  if (!currentStream) {
-    updateFlashBtnUI(false);
-    return;
-  }
-  const [track] = currentStream.getVideoTracks();
-  const caps = (track && track.getCapabilities) ? track.getCapabilities() : {};
-  const supported = !!caps.torch;
+async function switchToTorchCapableBackCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return false;
+  const prevTrack = currentStream?.getVideoTracks()?.[0];
+  const prevDeviceId = prevTrack?.getSettings ? prevTrack.getSettings().deviceId : null;
 
-  if (!supported || useFrontCamera) {
-    updateFlashBtnUI(false);
-    return;
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const videoInputs = devices.filter(d => d.kind === 'videoinput' && d.deviceId);
+  if (videoInputs.length <= 1) return false;
+
+  // Sort likely rear cameras first
+  const candidates = videoInputs
+    .filter(d => d.deviceId !== prevDeviceId)
+    .sort((a, b) => {
+      const rank = (lbl) => {
+        const l = (lbl || '').toLowerCase();
+        if (l.includes('back') || l.includes('rear') || l.includes('environment')) return l.includes('0') ? 0 : 1;
+        if (l.includes('front') || l.includes('user')) return 3;
+        return 2;
+      };
+      return rank(a.label) - rank(b.label);
+    });
+
+  // Stop current camera first because Android only allows one camera stream at a time
+  if (currentStream) {
+    currentStream.getTracks().forEach(t => t.stop());
+    currentStream = null;
   }
 
-  updateFlashBtnUI(true);
-  if (torchEnabled) {
-    applyTorch(true);
+  for (const dev of candidates) {
+    let testStream = null;
+    try {
+      testStream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: dev.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+      const [track] = testStream.getVideoTracks();
+      await new Promise(r => setTimeout(r, 450));
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      const ok = caps.torch || await tryApplyTorch(track, true);
+      if (ok) {
+        await tryApplyTorch(track, true);
+        currentStream = testStream;
+        video.srcObject = currentStream;
+        preferredBackDeviceId = dev.deviceId;
+        return true;
+      }
+      testStream.getTracks().forEach(t => t.stop());
+    } catch {
+      if (testStream) testStream.getTracks().forEach(t => t.stop());
+    }
   }
+
+  // Restore original rear camera if none supported torch
+  try {
+    currentStream = await navigator.mediaDevices.getUserMedia({
+      video: prevDeviceId
+        ? { deviceId: { exact: prevDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        : { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+    video.srcObject = currentStream;
+  } catch {
+    // fallback handled by caller
+  }
+  return false;
 }
 
-video.addEventListener('loadedmetadata', checkFlashSupportAndRestore);
+async function toggleFlash(enable) {
+  if (!currentStream || useFrontCamera) return;
+  const [track] = currentStream.getVideoTracks();
+  if (!track) return;
+
+  flashBtn.disabled = true;
+  flashBtn.textContent = enable ? 'Turning ON...' : 'Turning OFF...';
+
+  // 1. Try directly on active rear track
+  if (await tryApplyTorch(track, enable)) {
+    torchEnabled = enable;
+    updateFlashBtnUI(enable, true);
+    setStatus(enable ? 'Flash ON — it will stay on for your entire sheet set.' : 'Flash turned OFF.', 'ok');
+    return;
+  }
+
+  // 2. If turning ON failed, try probing other rear camera lenses (multi-camera Android phones)
+  if (enable) {
+    setStatus('Checking rear camera lenses for flash...', '');
+    const switched = await switchToTorchCapableBackCamera();
+    if (switched) {
+      torchEnabled = true;
+      updateFlashBtnUI(true, true);
+      setStatus('Flash ON — it will stay on for your entire sheet set.', 'ok');
+      return;
+    }
+  }
+
+  // 3. Hardware/browser does not expose WebRTC torch
+  torchEnabled = false;
+  updateFlashBtnUI(false, false);
+  setStatus('Flash cannot be controlled by this browser/device. (Supported on Android Google Chrome; iPhone Safari & laptop webcams block web flash control.)', 'error');
+}
+
+function scheduleFlashCapabilityChecks() {
+  if (!currentStream || useFrontCamera) {
+    updateFlashBtnUI(false, false);
+    return;
+  }
+
+  // Keep button clickable while rear camera is active so user can still trigger lens probe
+  updateFlashBtnUI(torchEnabled, true);
+
+  [350, 1000].forEach((delay) => {
+    setTimeout(async () => {
+      if (!currentStream || useFrontCamera) return;
+      const [track] = currentStream.getVideoTracks();
+      if (!track) return;
+      if (torchEnabled) {
+        await tryApplyTorch(track, true);
+        updateFlashBtnUI(true, true);
+      }
+    }, delay);
+  });
+}
+
+video.addEventListener('playing', scheduleFlashCapabilityChecks);
 
 async function startCamera() {
   try {
     if (currentStream) {
       currentStream.getTracks().forEach(t => t.stop());
     }
-    const constraints = {
-      video: {
-        facingMode: useFrontCamera ? 'user' : { ideal: 'environment' },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 }
-      },
-      audio: false
-    };
-    currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+
+    const videoConstraints = useFrontCamera
+      ? { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 } }
+      : preferredBackDeviceId
+        ? { deviceId: { exact: preferredBackDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        : { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+
+    currentStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
     video.srcObject = currentStream;
-    checkFlashSupportAndRestore();
+
+    if (useFrontCamera) {
+      torchEnabled = false;
+      updateFlashBtnUI(false, false);
+    } else {
+      updateFlashBtnUI(torchEnabled, true);
+      scheduleFlashCapabilityChecks();
+    }
+
     setStatus('Camera active. Align full OMR sheet inside frame and tap Capture.', '');
   } catch (err) {
-    updateFlashBtnUI(false);
+    preferredBackDeviceId = null;
+    updateFlashBtnUI(false, false);
     setStatus('Camera unavailable or permission denied. You can still use "Upload Photo".', 'error');
   }
 }
